@@ -89,6 +89,36 @@ static obs_properties_t *tx_props(void *u)
 	return p;
 }
 
+/* ------------- NADAJNIK CAŁEGO MIKSU (ścieżka 1) ------------- */
+static void mix_audio(void *data, size_t mix_idx, struct audio_data *in)
+{
+	UNUSED_PARAMETER(mix_idx);
+	struct obs_audio_data a = {0};
+	a.data[0] = in->data[0];
+	a.data[1] = in->data[1];
+	a.frames = in->frames;
+	tx_audio(data, &a);
+}
+
+static const char *mix_name(void *u) { UNUSED_PARAMETER(u); return "LAN Audio: nadajnik (cały miks)"; }
+
+static void *mix_create(obs_data_t *s, obs_source_t *src)
+{
+	void *tx = tx_create(s, src);
+	struct audio_convert_info conv = {0};
+	conv.samples_per_sec = audio_output_get_sample_rate(obs_get_audio());
+	conv.format = AUDIO_FORMAT_FLOAT_PLANAR;
+	conv.speakers = SPEAKERS_STEREO;
+	obs_add_raw_audio_callback(0, &conv, mix_audio, tx);
+	return tx;
+}
+
+static void mix_destroy(void *data)
+{
+	obs_remove_raw_audio_callback(0, mix_audio, data);
+	tx_destroy(data);
+}
+
 /* ---------------- ODBIORNIK ---------------- */
 struct receiver {
 	obs_source_t *source;
@@ -325,6 +355,18 @@ static struct obs_source_info tx_info = {
 	.get_properties = tx_props,
 };
 
+static struct obs_source_info mix_info = {
+	.id = "lan_audio_mix_tx",
+	.type = OBS_SOURCE_TYPE_INPUT,
+	.output_flags = OBS_SOURCE_AUDIO,
+	.get_name = mix_name,
+	.create = mix_create,
+	.destroy = mix_destroy,
+	.update = tx_update,
+	.get_defaults = tx_defaults,
+	.get_properties = tx_props,
+};
+
 static struct obs_source_info rx_info = {
 	.id = "lan_audio_rx",
 	.type = OBS_SOURCE_TYPE_INPUT,
@@ -343,6 +385,7 @@ bool obs_module_load(void)
 	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
 		return false;
 	obs_register_source(&tx_info);
+	obs_register_source(&mix_info);
 	obs_register_source(&rx_info);
 	return true;
 }
