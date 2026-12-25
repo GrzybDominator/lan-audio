@@ -38,8 +38,4 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
 
-find_library(SWR_LIB swresample REQUIRED)
-find_library(AVUTIL_LIB avutil REQUIRED)
-find_path(FFMPEG_INC libswresample/swresample.h REQUIRED)
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${FFMPEG_INC})
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${SWR_LIB} ${AVUTIL_LIB} ws2_32)
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32)
