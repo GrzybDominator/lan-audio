@@ -3,8 +3,6 @@
 #include <ws2tcpip.h>
 #include <obs-module.h>
 #include <util/platform.h>
-#include <libswresample/swresample.h>
-#include <libavutil/opt.h>
 
 OBS_DECLARE_MODULE()
 
@@ -99,7 +97,8 @@ struct receiver {
 	int port, target_ms;
 
 	SOCKET sock;
-	SwrContext *swr;
+	float hist[4][2];          /* ostatnie próbki wejściowe */
+	double pos;
 	uint32_t in_rate, out_rate, next_seq;
 	bool have_seq, playing;
 	float fifo[FIFO_FRAMES * 2];
@@ -115,35 +114,33 @@ static void fifo_drop(struct receiver *rx, uint32_t n)
 	rx->count -= n;
 }
 
+/* Resampler (interpolacja Hermite'a). delta > 0 daje więcej próbek. */
 static void resample_push(struct receiver *rx, const float *pcm, int frames)
 {
-	float out[1024 * 2];
-	uint8_t *op = (uint8_t *)out;
-	const uint8_t *ip = (const uint8_t *)pcm;
-	int n = swr_convert(rx->swr, &op, 1024, &ip, frames);
+	double ratio = (double)rx->in_rate / ((double)rx->out_rate + rx->delta);
 
-	for (int i = 0; i < n; i++) {
-		if (rx->count == FIFO_FRAMES)
-			fifo_drop(rx, 1);
-		uint32_t w = (rx->head + rx->count++) % FIFO_FRAMES;
-		rx->fifo[w * 2] = out[i * 2];
-		rx->fifo[w * 2 + 1] = out[i * 2 + 1];
+	for (int i = 0; i < frames; i++) {
+		memmove(rx->hist, rx->hist + 1, sizeof(rx->hist[0]) * 3);
+		rx->hist[3][0] = pcm[i * 2];
+		rx->hist[3][1] = pcm[i * 2 + 1];
+
+		for (; rx->pos < 1.0; rx->pos += ratio) {
+			if (rx->count == FIFO_FRAMES)
+				fifo_drop(rx, 1);
+			uint32_t w = (rx->head + rx->count++) % FIFO_FRAMES;
+			float t = (float)rx->pos;
+
+			for (int c = 0; c < 2; c++) {
+				float y0 = rx->hist[0][c], y1 = rx->hist[1][c];
+				float y2 = rx->hist[2][c], y3 = rx->hist[3][c];
+				float c1 = 0.5f * (y2 - y0);
+				float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+				float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+				rx->fifo[w * 2 + c] = ((c3 * t + c2) * t + c1) * t + y1;
+			}
+		}
+		rx->pos -= 1.0;
 	}
-}
-
-static bool make_swr(struct receiver *rx, uint32_t in_rate)
-{
-	AVChannelLayout st = AV_CHANNEL_LAYOUT_STEREO;
-	swr_free(&rx->swr);
-	if (swr_alloc_set_opts2(&rx->swr, &st, AV_SAMPLE_FMT_FLT, rx->out_rate,
-				&st, AV_SAMPLE_FMT_FLT, in_rate, 0, NULL) < 0)
-		return false;
-	/* resampler włączony od początku, żeby korekta nie robiła trzasku */
-	av_opt_set_int(rx->swr, "flags", SWR_FLAG_RESAMPLE, 0);
-	if (swr_init(rx->swr) < 0)
-		return false;
-	rx->in_rate = in_rate;
-	return true;
 }
 
 static void drain_socket(struct receiver *rx)
@@ -157,10 +154,7 @@ static void drain_socket(struct receiver *rx)
 		    p.frames > PKT_FRAMES || len != (int)(HDR + p.frames * 8) ||
 		    p.rate < 8000 || p.rate > 192000)
 			continue;
-		if (p.rate != rx->in_rate && !make_swr(rx, p.rate)) {
-			rx->in_rate = 0;
-			continue;
-		}
+		rx->in_rate = p.rate;
 		if (rx->have_seq) {
 			int32_t gap = (int32_t)(p.seq - rx->next_seq);
 			if (gap < 0 && gap > -50)
@@ -234,7 +228,6 @@ static DWORD WINAPI rx_thread(LPVOID data)
 			int d = (int)(-(rx->avg - target) * 0.05);
 			int max = rx->out_rate / 1000; /* 0,1% */
 			rx->delta = d > max ? max : d < -max ? -max : d;
-			swr_set_compensation(rx->swr, rx->delta, rx->out_rate);
 		}
 		if (tick % 3000 == 0) /* co ok. 30 s */
 			blog(LOG_INFO,
@@ -257,7 +250,6 @@ static void rx_stop(struct receiver *rx)
 	if (rx->sock != INVALID_SOCKET)
 		closesocket(rx->sock);
 	rx->sock = INVALID_SOCKET;
-	swr_free(&rx->swr);
 }
 
 static void rx_update(void *data, obs_data_t *s)
@@ -268,6 +260,9 @@ static void rx_update(void *data, obs_data_t *s)
 	rx->target_ms = (int)obs_data_get_int(s, "buffer");
 	rx->head = rx->count = rx->in_rate = 0;
 	rx->lost = rx->underruns = rx->trims = 0;
+	rx->delta = 0;
+	rx->pos = 0;
+	memset(rx->hist, 0, sizeof(rx->hist));
 	rx->have_seq = rx->playing = false;
 	rx->stop = 0;
 
